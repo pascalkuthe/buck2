@@ -1066,20 +1066,6 @@ impl LocalExecutor {
         }
     }
 
-    #[cfg(not(unix))]
-    async fn initialize_worker(
-        &self,
-        _request: &CommandExecutionRequest,
-        manager: CommandExecutionManagerWithClaim,
-        _dispatcher: EventDispatcher,
-    ) -> ControlFlow<
-        CommandExecutionResult,
-        (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
-    > {
-        ControlFlow::Continue((None, manager))
-    }
-
-    #[cfg(unix)]
     async fn initialize_worker(
         &self,
         request: &CommandExecutionRequest,
@@ -1089,8 +1075,13 @@ impl LocalExecutor {
         CommandExecutionResult,
         (Option<Arc<WorkerHandle>>, CommandExecutionManagerWithClaim),
     > {
-        if let (Some(worker_spec), Some(worker_pool), ForkserverAccess::Client(_)) =
-            (request.worker(), self.worker_pool.dupe(), &self.forkserver)
+        // Unix spawns workers through the forkserver; Windows spawns them directly.
+        #[cfg(unix)]
+        let can_spawn = matches!(self.forkserver, ForkserverAccess::Client(_));
+        #[cfg(not(unix))]
+        let can_spawn = true;
+        if let (Some(worker_spec), Some(worker_pool), true) =
+            (request.worker(), self.worker_pool.dupe(), can_spawn)
         {
             let env = worker_spec
                 .env

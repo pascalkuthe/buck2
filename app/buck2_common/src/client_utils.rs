@@ -97,6 +97,46 @@ pub async fn get_channel_uds(
     ))
 }
 
+/// Connect to a gRPC server listening on the Windows named pipe `name`
+/// (`\\.\pipe\...`), the Windows counterpart of [`get_channel_uds`].
+#[cfg(windows)]
+pub async fn get_channel_named_pipe(name: &std::ffi::OsStr) -> buck2_error::Result<Channel> {
+    use tonic::codegen::http::Uri;
+    use tower::service_fn;
+
+    let pipe = name.to_owned();
+    // As for the unix socket, the URL is not used: the connector opens the pipe.
+    Endpoint::try_from("http://[::]:50051")?
+        .connect_with_connector(service_fn(move |_: Uri| {
+            let pipe = pipe.clone();
+            async move {
+                // ERROR_PIPE_BUSY: every instance of the pipe is taken; the server
+                // creates the next one as soon as it accepted, so retry briefly.
+                const ERROR_PIPE_BUSY: i32 = 231;
+                let mut attempts = 0;
+                let io = loop {
+                    match tokio::net::windows::named_pipe::ClientOptions::new().open(&pipe) {
+                        Ok(io) => break io,
+                        Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && attempts < 100 => {
+                            attempts += 1;
+                            tokio::time::sleep(Duration::from_millis(10)).await;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                };
+                Ok::<_, std::io::Error>(hyper_util::rt::tokio::TokioIo::new(io))
+            }
+        }))
+        .await
+        .tag(ErrorTag::ServerTransportError)
+        .with_buck_error_context(|| {
+            format!(
+                "Failed to connect to named pipe `{}`",
+                name.to_string_lossy()
+            )
+        })
+}
+
 pub async fn get_channel_tcp(socket_addr: Ipv4Addr, port: u16) -> buck2_error::Result<Channel> {
     Endpoint::try_from(format!("http://{socket_addr}:{port}"))?
         .connect()

@@ -14,6 +14,7 @@ use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+#[cfg(unix)]
 use buck2_common::client_utils::get_channel_uds;
 use buck2_common::client_utils::retrying;
 use buck2_common::liveliness_observer::LivelinessGuard;
@@ -88,7 +89,6 @@ pub enum WorkerInitError {
     InternalError(buck2_error::Error),
 }
 
-#[cfg_attr(windows, allow(dead_code))]
 impl WorkerInitError {
     pub(crate) fn to_command_execution_result(
         &self,
@@ -203,19 +203,55 @@ fn spawn_via_forkserver(
     })
 }
 
+/// Windows has no forkserver: the worker is spawned directly, like a local
+/// action without one (`LocalExecutor::exec`), in its own job object, which
+/// kills the worker's process tree when buck2 drops it or exits. The graceful
+/// shutdown timeout is not honoured (Windows process groups ignore it too).
 #[cfg(not(unix))]
 fn spawn_via_forkserver(
     _forkserver: ForkserverAccess,
-    _exe: OsString,
-    _args: Vec<OsString>,
-    _env: Vec<(OsString, OsString)>,
-    _working_directory: AbsNormPathBuf,
-    _liveliness_observer: impl LivelinessObserver + 'static,
-    _std_redirects: &StdRedirectPaths,
+    exe: OsString,
+    args: Vec<OsString>,
+    env: Vec<(OsString, OsString)>,
+    working_directory: AbsNormPathBuf,
+    liveliness_observer: impl LivelinessObserver + 'static,
+    std_redirects: &StdRedirectPaths,
     _socket_path: &AbsNormPathBuf,
     _graceful_shutdown_timeout_s: Option<u32>,
 ) -> JoinHandle<buck2_error::Result<GatherOutputStatus>> {
-    unreachable!("workers should not be initialized off unix")
+    use buck2_execute_local::DefaultKillProcess;
+    use buck2_execute_local::decode_command_event_stream;
+    use buck2_execute_local::maybe_absolutize_exe;
+    use buck2_execute_local::spawn_command_and_stream_events;
+    use buck2_execute_local::status_decoder::DefaultStatusDecoder;
+    use buck2_util::process::background_command;
+
+    use crate::executors::local::apply_local_execution_environment;
+
+    let std_redirects = std_redirects.clone();
+    tokio::spawn(async move {
+        let exe = maybe_absolutize_exe(&exe, &working_directory)?;
+        let mut cmd = background_command(exe.as_ref());
+        cmd.current_dir(working_directory.as_path());
+        cmd.args(args);
+        apply_local_execution_environment(&mut cmd, &working_directory, env, None);
+        let alive = liveliness_observer
+            .while_alive()
+            .map(|()| Ok(GatherOutputStatus::Cancelled));
+        let stream = spawn_command_and_stream_events(
+            cmd,
+            None,
+            alive,
+            DefaultStatusDecoder,
+            DefaultKillProcess::default(),
+            Some(std_redirects),
+            true,
+            None,
+            futures::stream::pending(),
+        )
+        .await?;
+        Ok(decode_command_event_stream(stream).await?.status)
+    })
 }
 
 async fn spawn_worker(
@@ -230,7 +266,12 @@ async fn spawn_worker(
 ) -> Result<WorkerHandle, WorkerInitError> {
     // Use fixed length path at /tmp to avoid 108 character limit for unix domain sockets
     let dir_name = format!("{}-{}", dispatcher.trace_id(), worker_id);
-    let worker_dir = AbsNormPathBuf::from("/tmp/buck2_worker".to_owned())
+    #[cfg(unix)]
+    let workers_dir = AbsNormPathBuf::from("/tmp/buck2_worker".to_owned());
+    // Windows: only the worker's stdout/stderr live here; it listens on a named pipe.
+    #[cfg(not(unix))]
+    let workers_dir = AbsNormPathBuf::new(std::env::temp_dir().join("buck2_worker"));
+    let worker_dir = workers_dir
         .map_err(WorkerInitError::InternalError)?
         .join(FileName::unchecked_new(&dir_name));
     let socket_path = worker_dir.join(FileName::unchecked_new("socket"));
@@ -254,7 +295,13 @@ async fn spawn_worker(
         args.join(" ")
     );
 
-    let worker_env = vec![("WORKER_SOCKET", socket_path.as_os_str())]
+    // Where the worker serves gRPC: a unix socket, or on Windows a named pipe
+    // (`WORKER_SOCKET` either way; the worker serves whichever its OS has).
+    #[cfg(unix)]
+    let endpoint = socket_path.as_os_str().to_owned();
+    #[cfg(not(unix))]
+    let endpoint = OsString::from(format!(r"\\.\pipe\buck2_worker-{dir_name}"));
+    let worker_env = vec![("WORKER_SOCKET", endpoint.as_os_str())]
         .into_iter()
         .map(|(k, v)| (OsString::from(k), OsString::from(v)));
     let env: Vec<(OsString, OsString)> = env.into_iter().chain(worker_env).collect();
@@ -278,12 +325,19 @@ async fn spawn_worker(
     // Might want to make this configurable, and/or measure impact of worker initialization on critical path
     let timeout = Duration::from_mins(1);
     let (channel, check_exit) = {
+        #[cfg(unix)]
         let socket_path = &socket_path;
+        #[cfg(not(unix))]
+        let endpoint = &endpoint;
 
         let connect = retrying(initial_delay, max_delay, timeout, move || {
             // TODO(ctolliday) T153604304
             // add handshake over grpc before returning a handle, to make sure the worker is responding
-            get_channel_uds(socket_path, false)
+            #[cfg(unix)]
+            let channel = get_channel_uds(socket_path, false);
+            #[cfg(not(unix))]
+            let channel = buck2_common::client_utils::get_channel_named_pipe(endpoint);
+            channel
         });
 
         let check_exit = async move {
@@ -588,20 +642,14 @@ impl WorkerHandle {
     }
 }
 
-#[cfg(unix)]
+/// The raw bytes on unix; on Windows WTF-8 (UTF-8 for every valid string).
 fn env_entries(env: &[(OsString, OsString)]) -> Vec<EnvironmentEntry> {
-    use std::os::unix::ffi::OsStrExt;
     env.iter()
         .map(|(k, v)| EnvironmentEntry {
-            key: k.as_bytes().into(),
-            value: v.as_bytes().into(),
+            key: k.as_encoded_bytes().into(),
+            value: v.as_encoded_bytes().into(),
         })
         .collect()
-}
-
-#[cfg(not(unix))]
-fn env_entries(_env: &[(OsString, OsString)]) -> Vec<EnvironmentEntry> {
-    unreachable!("worker should not exist off unix")
 }
 
 impl WorkerHandle {

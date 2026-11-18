@@ -81,5 +81,9 @@ nix.workspace = true
 tower.workspace = true
 xattr.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+hyper-util.workspace = true
+tower.workspace = true
+
 [lints]
 workspace = true
