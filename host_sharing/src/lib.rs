@@ -13,6 +13,7 @@ mod named_semaphores;
 pub use named_semaphores::NamedSemaphores;
 
 pub mod host_sharing;
+pub use crate::host_sharing::DEFAULT_IO_BOUND_PERMITS;
 pub use crate::host_sharing::HostSharingBroker;
 pub use crate::host_sharing::HostSharingRequirements;
 pub use crate::host_sharing::HostSharingStrategy;

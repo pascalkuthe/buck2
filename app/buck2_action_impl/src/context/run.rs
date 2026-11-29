@@ -77,6 +77,8 @@ pub(crate) enum RunActionError {
     InvalidTimeout(u32),
     #[error("`weight` and `weight_percentage` cannot both be passed")]
     DuplicateWeightsSpecified,
+    #[error("`io_bound` cannot be combined with `weight` or `weight_percentage`")]
+    IoBoundWithWeight,
     #[error("`dep_files` value with key `{}` has an invalid count of associated outputs. Expected 1, got {}.", .key, .count)]
     InvalidDepFileOutputs { key: String, count: usize },
     #[error("`dep_files` with keys `{}` and `{}` are using the same tag", .first, .second)]
@@ -131,6 +133,9 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
     ///   event stream, and must be unique for a given target
     /// * `weight`: used to note how heavy the command is and will typically be set to a higher
     ///   value to indicate that less such commands should be run in parallel (if running locally)
+    /// * `io_bound`: an action that mostly waits on I/O (a download): it holds no permit of the
+    ///   `-j` pool, only one of the I/O pool (`[build] io_bound_concurrency`, default 8). Cannot be
+    ///   combined with `weight` or `weight_percentage`
     /// * `no_outputs_cleanup`: if this flag is set then Buck2 won't clean the outputs of a previous
     ///   build that might be present on a disk; in which case, command from arguments should be
     ///   responsible for the cleanup (that is useful, for example, when an action is supporting
@@ -258,6 +263,7 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
         #[starlark(require = named, default = false)] always_print_stderr: bool,
         #[starlark(require = named)] weight: Option<u32>,
         #[starlark(require = named)] weight_percentage: Option<u32>,
+        #[starlark(require = named, default = false)] io_bound: bool,
         #[starlark(require = named)] dep_files: Option<SmallMap<&'v str, &'v ArtifactTag>>,
         #[starlark(require = named)] metadata_env_var: Option<String>,
         #[starlark(require = named)] metadata_path: Option<String>,
@@ -416,7 +422,12 @@ pub(crate) fn analysis_actions_methods_run(methods: &mut MethodsBuilder) {
             None => (StarlarkCmdArgs::default(), None, None),
         };
 
+        if io_bound && (weight.is_some() || weight_percentage.is_some()) {
+            return Err(buck2_error::Error::from(RunActionError::IoBoundWithWeight).into());
+        }
+
         let weight = match (weight, weight_percentage) {
+            (None, None) if io_bound => WeightClass::IoBound,
             (None, None) => WeightClass::Permits(1),
             (Some(v), None) => {
                 if v == 0 {

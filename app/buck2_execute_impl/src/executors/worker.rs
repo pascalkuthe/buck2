@@ -380,6 +380,7 @@ impl WorkerPool {
                     Arc::new(HostSharingBroker::new(
                         HostSharingStrategy::Fifo,
                         concurrency,
+                        host_sharing::DEFAULT_IO_BOUND_PERMITS,
                     ))
                 })
                 .clone()

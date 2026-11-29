@@ -124,6 +124,12 @@ fn weight_class_to_grpc(
             Value::Permits(p.try_into().buck_error_context("Invalid `permits`")?)
         }
         WeightClass::Percentage(p) => Value::Percentage(p.into_value().into()),
+        // Only run actions can be I/O-bound; test commands never carry it.
+        WeightClass::IoBound => {
+            return Err(internal_error!(
+                "`io_bound` weight class has no gRPC representation"
+            ));
+        }
     };
 
     Ok(buck2_host_sharing_proto::WeightClass { value: Some(value) })

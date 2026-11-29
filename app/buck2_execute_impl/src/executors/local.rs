@@ -1809,6 +1809,7 @@ mod tests {
             Arc::new(HostSharingBroker::new(
                 HostSharingStrategy::SmallerTasksFirst,
                 1,
+                host_sharing::DEFAULT_IO_BOUND_PERMITS,
             )),
             temp.path().root().to_buf(),
             ForkserverAccess::None,

@@ -23,6 +23,10 @@ use crate::NamedSemaphores;
 
 const SINGLE_RUN: usize = 1;
 
+/// Default size of the I/O pool that `WeightClass::IoBound` requests draw from
+/// (`[build] io_bound_concurrency`).
+pub const DEFAULT_IO_BOUND_PERMITS: usize = 8;
+
 /// This class is intended to represent the resources required by each test. This is then used to
 /// map onto resources available on the machine where the tests are run on in order to not saturate the
 /// machine and adversely impact testrunning performance and reliability.
@@ -39,6 +43,9 @@ pub enum WeightClass {
     Permits(usize),
     /// A percentage of available resources.
     Percentage(WeightPercentage),
+    /// Mostly waits on I/O (e.g. a download): takes no permit of the machine pool, only one
+    /// permit of the separate, smaller I/O pool.
+    IoBound,
 }
 
 impl fmt::Display for WeightClass {
@@ -46,6 +53,7 @@ impl fmt::Display for WeightClass {
         match self {
             Self::Permits(p) => write!(w, "{p}"),
             Self::Percentage(p) => write!(w, "{}%", p.into_value()),
+            Self::IoBound => write!(w, "io_bound"),
         }
     }
 }
@@ -129,6 +137,8 @@ pub struct HostSharingGuard {
 pub struct HostSharingBroker {
     permits: SharedSemaphore,
     num_machine_permits: usize,
+    /// The pool `WeightClass::IoBound` requests take their one permit from instead of `permits`.
+    io_permits: SharedSemaphore,
     named_semaphores: Arc<NamedSemaphores>,
 }
 
@@ -157,6 +167,8 @@ impl HostSharingBroker {
                 let percentage: usize = percentage.into_value().into();
                 (self.num_machine_permits * percentage).div_ceil(100)
             }
+            // No permit of the machine pool; the I/O pool permit is taken in `acquire`.
+            WeightClass::IoBound => 0,
         };
 
         RequestedPermits {
@@ -168,26 +180,31 @@ impl HostSharingBroker {
     pub fn new_with_named_semaphores(
         host_sharing_strategy: HostSharingStrategy,
         num_machine_permits: usize,
+        num_io_permits: usize,
         named_semaphores: Arc<NamedSemaphores>,
     ) -> Self {
-        let permits = match host_sharing_strategy {
-            HostSharingStrategy::Fifo => SharedSemaphore::new(true, num_machine_permits),
-            HostSharingStrategy::SmallerTasksFirst => {
-                SharedSemaphore::new(false, num_machine_permits)
-            }
+        let is_fair = match host_sharing_strategy {
+            HostSharingStrategy::Fifo => true,
+            HostSharingStrategy::SmallerTasksFirst => false,
         };
 
         Self {
-            permits,
+            permits: SharedSemaphore::new(is_fair, num_machine_permits),
             num_machine_permits,
+            io_permits: SharedSemaphore::new(is_fair, num_io_permits),
             named_semaphores,
         }
     }
 
-    pub fn new(host_sharing_strategy: HostSharingStrategy, num_machine_permits: usize) -> Self {
+    pub fn new(
+        host_sharing_strategy: HostSharingStrategy,
+        num_machine_permits: usize,
+        num_io_permits: usize,
+    ) -> Self {
         Self::new_with_named_semaphores(
             host_sharing_strategy,
             num_machine_permits,
+            num_io_permits,
             Arc::new(NamedSemaphores::new()),
         )
     }
@@ -202,29 +219,57 @@ impl HostSharingBroker {
     ) -> HostSharingGuard {
         match host_sharing_requirements {
             HostSharingRequirements::Shared(weight_class) => {
-                let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, iter::empty())
+                self.acquire_from_weight_and_identifiers(weight_class, iter::empty())
                     .await
             }
             HostSharingRequirements::ExclusiveAccess => {
-                self.acquire_from_permits_and_identifiers(self.num_machine_permits, iter::empty())
-                    .await
+                self.acquire_from_permits_and_identifiers(
+                    &self.permits,
+                    self.num_machine_permits,
+                    iter::empty(),
+                )
+                .await
             }
             HostSharingRequirements::OnePerToken(identifier, weight_class) => {
-                let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, iter::once(identifier))
+                self.acquire_from_weight_and_identifiers(weight_class, iter::once(identifier))
                     .await
             }
             HostSharingRequirements::OnePerTokens(sorted_identifiers, weight_class) => {
-                let permits = self.requested_permits(weight_class).into_count();
-                self.acquire_from_permits_and_identifiers(permits, sorted_identifiers.iter())
+                self.acquire_from_weight_and_identifiers(weight_class, sorted_identifiers.iter())
                     .await
+            }
+        }
+    }
+
+    async fn acquire_from_weight_and_identifiers<'a>(
+        &self,
+        weight_class: &WeightClass,
+        sorted_identifiers: impl Iterator<Item = &'a String>,
+    ) -> HostSharingGuard {
+        match weight_class {
+            WeightClass::IoBound => {
+                self.acquire_from_permits_and_identifiers(
+                    &self.io_permits,
+                    SINGLE_RUN,
+                    sorted_identifiers,
+                )
+                .await
+            }
+            WeightClass::Permits(_) | WeightClass::Percentage(_) => {
+                let permits = self.requested_permits(weight_class).into_count();
+                self.acquire_from_permits_and_identifiers(
+                    &self.permits,
+                    permits,
+                    sorted_identifiers,
+                )
+                .await
             }
         }
     }
 
     async fn acquire_from_permits_and_identifiers<'a>(
         &self,
+        pool: &SharedSemaphore,
         num_requested_permits: usize,
         sorted_identifiers: impl Iterator<Item = &'a String>,
     ) -> HostSharingGuard {
@@ -240,7 +285,7 @@ impl HostSharingBroker {
             let name_guard = run_semaphore.acquire(SINGLE_RUN).await;
             name_guards.push(name_guard);
         }
-        let run_guard = self.permits.acquire(num_requested_permits).await;
+        let run_guard = pool.acquire(num_requested_permits).await;
 
         HostSharingGuard {
             _run_guard: run_guard,
@@ -257,13 +302,65 @@ pub enum HostSharingStrategy {
 
 #[cfg(test)]
 mod tests {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Context;
+    use std::task::Poll;
+    use std::task::Waker;
+
     use super::*;
+
+    /// Polls `fut` once; `Some` if it completed.
+    fn poll_once<F: Future>(fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
+        match fut.poll(&mut Context::from_waker(Waker::noop())) {
+            Poll::Ready(v) => Some(v),
+            Poll::Pending => None,
+        }
+    }
+
+    #[test]
+    fn test_io_bound_ignores_full_machine_pool() {
+        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 2, 1);
+
+        let _cpu = poll_once(pin!(
+            broker.acquire(&HostSharingRequirements::Shared(WeightClass::Permits(2)))
+        ))
+        .expect("machine pool is free");
+
+        // The machine pool is fully held, but an I/O-bound request does not use it.
+        assert!(
+            poll_once(pin!(broker.acquire(&HostSharingRequirements::Shared(
+                WeightClass::Permits(1)
+            ))))
+            .is_none()
+        );
+        assert!(
+            poll_once(pin!(
+                broker.acquire(&HostSharingRequirements::Shared(WeightClass::IoBound))
+            ))
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn test_io_bound_waits_for_io_pool() {
+        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 2, 1);
+        let io = HostSharingRequirements::Shared(WeightClass::IoBound);
+
+        let first = poll_once(pin!(broker.acquire(&io))).expect("I/O pool is free");
+
+        let mut second = pin!(broker.acquire(&io));
+        assert!(poll_once(second.as_mut()).is_none());
+
+        drop(first);
+        assert!(poll_once(second.as_mut()).is_some());
+    }
 
     #[test]
     // if we only have 2 machine permits then even a test requiring 4 permits will be capped to only require 2 permits
     // (otherwise it would not run)
     fn test_heavyweight_capped_to_machine_permits() {
-        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 2);
+        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 2, 1);
 
         let permits = broker
             .requested_permits(&WeightClass::Permits(4))
@@ -278,7 +375,7 @@ mod tests {
 
     #[test]
     fn test_percentage() {
-        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 10);
+        let broker = HostSharingBroker::new(HostSharingStrategy::SmallerTasksFirst, 10, 1);
 
         assert_eq!(
             broker

@@ -11,6 +11,7 @@
 use std::collections::BTreeSet;
 use std::io::BufWriter;
 use std::marker::PhantomData;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
@@ -795,9 +796,19 @@ impl DiceCommandUpdater<'_, '_> {
             re_fallback_on_estimated_queue_time_exceeds,
         };
 
+        // I/O-bound actions (`io_bound = True`) take no permit of the `-j` pool, only one of
+        // this separate, smaller pool.
+        let io_bound_concurrency = root_config
+            .parse::<NonZeroUsize>(BuckconfigKeyRef {
+                section: "build",
+                property: "io_bound_concurrency",
+            })?
+            .map_or(host_sharing::DEFAULT_IO_BOUND_PERMITS, NonZeroUsize::get);
+
         let host_sharing_broker = HostSharingBroker::new_with_named_semaphores(
             HostSharingStrategy::SmallerTasksFirst,
             concurrency,
+            io_bound_concurrency,
             self.cmd_ctx
                 .base_context
                 .daemon
